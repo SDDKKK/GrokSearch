@@ -3,6 +3,7 @@
 import pytest
 
 from grok_search.config import config
+from grok_search.runtime import ModelRegistry
 from grok_search.services.grok import GrokService
 
 
@@ -61,7 +62,7 @@ async def test_rank_sources_canonicalizes_markdown_input_before_provider(
         None.
     """
     provider = FakeProvider()
-    service = GrokService(config=config, model_registry=object())
+    service = GrokService(config=config, model_registry=ModelRegistry())
 
     async def fake_resolve_request_model(requested_model: str) -> str:
         """

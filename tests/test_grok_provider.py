@@ -347,8 +347,10 @@ async def test_search_retries_responses_without_explicit_tools_for_auto_search_p
     result = await provider.search("What is FastMCP?")
 
     assert result == "Auto-search answer."
-    assert fake_client.post_calls[0]["json"]["tools"] == [{"type": "web_search"}]
-    assert "tools" not in fake_client.post_calls[1]["json"]
+    first_payload = cast(dict[str, object], fake_client.post_calls[0]["json"])
+    second_payload = cast(dict[str, object], fake_client.post_calls[1]["json"])
+    assert first_payload["tools"] == [{"type": "web_search"}]
+    assert "tools" not in second_payload
 
 
 @pytest.mark.asyncio

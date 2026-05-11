@@ -4,6 +4,8 @@ import asyncio
 
 import httpx
 
+from ..utils import join_api_url
+
 
 class ModelRegistry:
     """
@@ -36,16 +38,22 @@ class ModelRegistry:
             A list of available model identifiers.
         """
         models_url = f"{api_url.rstrip('/')}/models"
+        fallback_models_url = join_api_url(api_url, "/models")
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
         async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(
-                models_url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-            )
-            response.raise_for_status()
-            data = response.json()
+            try:
+                response = await client.get(models_url, headers=headers)
+                response.raise_for_status()
+                data = response.json()
+            except Exception:
+                if fallback_models_url == models_url:
+                    raise
+                response = await client.get(fallback_models_url, headers=headers)
+                response.raise_for_status()
+                data = response.json()
 
         models: list[str] = []
         for item in (data or {}).get("data", []) or []:

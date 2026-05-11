@@ -21,6 +21,7 @@ from tenacity.wait import wait_base
 from ..logger import log_info
 from ..prompts import RANK_SOURCES_PROMPT, SEARCH_PROMPT, URL_DESCRIBE_PROMPT
 from ..runtime import RetrySettings
+from ..utils import join_api_url as _join_api_url
 from ..utils import sanitize_model_output
 from .base import BaseSearchProvider
 
@@ -112,20 +113,6 @@ def _extract_text_from_payload(payload: dict[str, Any]) -> str:
         return "".join(fragment for fragment in fragments if fragment)
 
     return ""
-
-
-def _join_api_url(base_url: str, path: str, api_version: str = "v1") -> str:
-    """
-    Join an OpenAI-compatible API base URL with an endpoint path.
-    """
-    normalized_base = base_url.rstrip("/")
-    normalized_path = path if path.startswith("/") else f"/{path}"
-    version_fragment = f"/{api_version}"
-
-    if normalized_base.endswith(version_fragment):
-        return f"{normalized_base}{normalized_path}"
-
-    return f"{normalized_base}{version_fragment}{normalized_path}"
 
 
 def _get_responses_message_content(item: dict[str, Any]) -> list[dict[str, Any]]:

@@ -12,6 +12,36 @@ from ..sources import (
     split_answer_and_sources,
 )
 
+SOURCE_PROVENANCE_WARNING = (
+    "Extra sources come from Tavily supplemental search results and are not "
+    "automatically verified as evidence for the answer."
+)
+
+
+def sources_with_provider(sources: list[dict], provider: str) -> list[dict]:
+    """Normalize source records and tag them with their provenance provider."""
+    return merge_sources([{**source, "provider": provider} for source in sources or []])
+
+
+def source_bundle(primary_sources: list[dict], extra_sources: list[dict]) -> dict:
+    """Build the canonical source cache payload with provenance fields."""
+    primary = merge_sources(primary_sources)
+    primary_urls = {source["url"] for source in primary}
+    extra = [
+        source
+        for source in merge_sources(extra_sources)
+        if source["url"] not in primary_urls
+    ]
+    merged = merge_sources(primary, extra)
+    bundle: dict[str, object] = {
+        "primary_sources": primary,
+        "extra_sources": extra,
+        "sources": merged,
+    }
+    if extra:
+        bundle["source_warning"] = SOURCE_PROVENANCE_WARNING
+    return bundle
+
 
 class GrokSearchProtocol(Protocol):
     """
@@ -244,8 +274,12 @@ class SearchService:
             tavily_results = tavily_value if isinstance(tavily_value, list) else None
 
         answer, grok_sources = split_answer_and_sources(grok_result)
-        extra = extra_results_to_sources(tavily_results)
-        all_sources = merge_sources(grok_sources, extra)
+        primary_sources = sources_with_provider(grok_sources, "grok")
+        extra_source_records = sources_with_provider(
+            extra_results_to_sources(tavily_results), "tavily"
+        )
+        cached_sources = source_bundle(primary_sources, extra_source_records)
+        all_sources = cached_sources["sources"]
 
         if not answer:
             if grok_error is not None:
@@ -263,7 +297,7 @@ class SearchService:
                     "retries."
                 )
 
-        await self._sources_cache.set(session_id, all_sources)
+        await self._sources_cache.set(session_id, cached_sources)
         return {
             "session_id": session_id,
             "content": answer,
@@ -288,6 +322,10 @@ class SearchService:
                 "sources_count": 0,
                 "error": "session_id_not_found_or_expired",
             }
+        if isinstance(sources, dict) and isinstance(sources.get("sources"), list):
+            response = {"session_id": session_id, **sources}
+            response["sources_count"] = len(sources["sources"])
+            return response
         return {
             "session_id": session_id,
             "sources": sources,

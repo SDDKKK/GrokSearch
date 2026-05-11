@@ -3,6 +3,7 @@
 from ..config import Config
 from ..providers.grok import GrokSearchProvider
 from ..runtime import ModelRegistry, get_retry_settings
+from ..sources import format_rank_sources_input
 
 
 class GrokService:
@@ -132,12 +133,17 @@ class GrokService:
         except ValueError as error:
             return {"query": query, "order": [], "error": str(error)}
 
+        canonical_sources_text, canonical_total = format_rank_sources_input(
+            sources_text, total
+        )
         try:
-            order = await provider.rank_sources(query, sources_text, total, ctx)
+            order = await provider.rank_sources(
+                query, canonical_sources_text, canonical_total, ctx
+            )
         except Exception as error:
             return {
                 "query": query,
                 "order": [],
                 "error": f"Rank sources failed: {type(error).__name__}: {error}",
             }
-        return {"query": query, "order": order, "total": total}
+        return {"query": query, "order": order, "total": canonical_total}

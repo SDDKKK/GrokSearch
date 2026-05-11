@@ -220,3 +220,77 @@ async def test_get_sources_returns_expiration_error_for_unknown_session() -> Non
         "sources_count": 0,
         "error": "session_id_not_found_or_expired",
     }
+
+
+@pytest.mark.asyncio
+async def test_web_search_caches_canonical_sources_with_provenance(monkeypatch) -> None:
+    """
+    Verify that primary Grok sources and supplemental Tavily sources stay distinct.
+
+    Args:
+        monkeypatch: The pytest monkeypatch fixture.
+
+    Returns:
+        None.
+    """
+    monkeypatch.setenv("GROK_API_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("GROK_API_KEY", "test-key")
+
+    search_service = SearchService(
+        config=config,
+        grok_service=FakeGrokService(
+            [
+                (
+                    "Canonical answer.\n\n"
+                    "## Sources\n"
+                    "- [Primary]( https://example.com/a )\n"
+                    "- [Duplicate primary](https://example.com/a)"
+                )
+            ]
+        ),
+        tavily_client=FakeTavilyClient(
+            is_configured=True,
+            results=[
+                {
+                    "title": "Duplicate extra",
+                    "url": "https://example.com/a",
+                    "content": "Should be deduped behind primary.",
+                },
+                {
+                    "title": "Extra",
+                    "url": "https://example.com/b",
+                    "content": "Supplemental result.",
+                },
+            ],
+        ),
+    )
+
+    result = await search_service.web_search(
+        "canonical source contract", extra_sources=2
+    )
+    cached = await search_service.get_sources(result["session_id"])
+
+    assert result["content"] == "Canonical answer."
+    assert result["sources_count"] == 2
+    assert cached["sources_count"] == 2
+    assert cached["sources"] == [
+        {"title": "Primary", "url": "https://example.com/a", "provider": "grok"},
+        {
+            "title": "Extra",
+            "url": "https://example.com/b",
+            "description": "Supplemental result.",
+            "provider": "tavily",
+        },
+    ]
+    assert cached["primary_sources"] == [
+        {"title": "Primary", "url": "https://example.com/a", "provider": "grok"}
+    ]
+    assert cached["extra_sources"] == [
+        {
+            "title": "Extra",
+            "url": "https://example.com/b",
+            "description": "Supplemental result.",
+            "provider": "tavily",
+        }
+    ]
+    assert "not automatically verified" in cached["source_warning"]

@@ -2,9 +2,17 @@
 
 from typing import Any, cast
 
+import httpx
 import pytest
 
-from grok_search.providers.grok import GrokSearchProvider
+from grok_search.prompts import SEARCH_PROMPT
+from grok_search.providers.grok import (
+    GrokSearchProvider,
+    ResponsesUnsupportedError,
+    _extract_responses_sources,
+    _extract_responses_text,
+    _join_api_url,
+)
 from grok_search.runtime import RetrySettings
 from grok_search.utils import sanitize_model_output
 
@@ -38,6 +46,41 @@ class FakeStreamResponse:
         """
         for line in self.lines:
             yield line
+
+
+class FakeAsyncClient:
+    """Minimal async HTTP client for deterministic provider POST tests."""
+
+    def __init__(self, post_responses: list[httpx.Response | Exception]) -> None:
+        """Store ordered POST responses and captured calls."""
+        self._post_responses = list(post_responses)
+        self.post_calls: list[dict[str, object]] = []
+
+    async def __aenter__(self):
+        """Return this fake client as an async context manager."""
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:
+        """Propagate exceptions raised inside the async context manager."""
+        del exc_type, exc, tb
+        return False
+
+    async def post(self, url: str, headers=None, json=None):
+        """Return the next configured POST response."""
+        self.post_calls.append({"url": url, "headers": headers, "json": json})
+        response_or_exc = self._post_responses.pop(0)
+        if isinstance(response_or_exc, Exception):
+            raise response_or_exc
+        return response_or_exc
+
+
+def _provider(api_url: str = "https://example.invalid/v1") -> GrokSearchProvider:
+    """Build a low-retry provider for tests."""
+    return GrokSearchProvider(
+        api_url,
+        "test-key",
+        retry_settings=RetrySettings(max_attempts=1, multiplier=1.0, max_wait=1),
+    )
 
 
 def test_sanitize_model_output_removes_think_and_meta_refusal() -> None:
@@ -88,6 +131,224 @@ async def test_parse_streaming_response_accepts_message_content_payload() -> Non
     result = await provider._parse_streaming_response(cast(Any, response))
 
     assert result == "Structured answer"
+
+
+def test_join_api_url_avoids_duplicate_v1() -> None:
+    """Verify endpoint joining keeps the version segment only once."""
+    assert _join_api_url("https://example.invalid", "/responses") == (
+        "https://example.invalid/v1/responses"
+    )
+    assert _join_api_url("https://example.invalid/v1", "/responses") == (
+        "https://example.invalid/v1/responses"
+    )
+
+
+def test_extract_responses_text_reads_output_text_blocks() -> None:
+    """Verify Responses message text is extracted from output_text blocks."""
+    payload = {
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {"type": "output_text", "text": "First line."},
+                    {"type": "output_text", "text": "Second line."},
+                ],
+            }
+        ]
+    }
+
+    assert _extract_responses_text(payload) == "First line.\nSecond line."
+
+
+def test_extract_responses_sources_deduplicates_and_normalizes_titles() -> None:
+    """Verify Responses sources are deduplicated and numeric titles normalize."""
+    payload = {
+        "output": [
+            {
+                "type": "web_search_call",
+                "action": {
+                    "sources": [
+                        {
+                            "title": "OpenAI Responses API",
+                            "url": "https://platform.openai.com/docs/api-reference/responses",
+                        }
+                    ]
+                },
+            },
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "Answer",
+                        "annotations": [
+                            {
+                                "type": "url_citation",
+                                "title": "1",
+                                "url": "https://platform.openai.com/docs/api-reference/responses",
+                            },
+                            {
+                                "type": "url_citation",
+                                "title": "2",
+                                "url": "https://developers.openai.com/api/docs/guides/migrate-to-responses/",
+                            },
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+
+    assert _extract_responses_sources(payload) == [
+        {
+            "title": "OpenAI Responses API",
+            "url": "https://platform.openai.com/docs/api-reference/responses",
+        },
+        {
+            "title": "developers.openai.com",
+            "url": "https://developers.openai.com/api/docs/guides/migrate-to-responses/",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execute_responses_search_formats_json_answer_and_sources(
+    monkeypatch,
+) -> None:
+    """Verify Responses JSON success returns answer text plus sources."""
+    provider = _provider("https://example.invalid")
+    response = httpx.Response(
+        200,
+        request=httpx.Request("POST", "https://example.invalid/v1/responses"),
+        json={
+            "output": [
+                {
+                    "type": "web_search_call",
+                    "action": {
+                        "sources": [
+                            {
+                                "title": "Example Source",
+                                "url": "https://example.com/source",
+                            }
+                        ]
+                    },
+                },
+                {
+                    "type": "message",
+                    "content": [
+                        {"type": "output_text", "text": "Responses answer."}
+                    ],
+                },
+            ]
+        },
+    )
+    fake_client = FakeAsyncClient([response])
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: fake_client)
+
+    result = await provider._execute_responses_search_with_retry(
+        {"Authorization": "Bearer test-key"}, {"model": "grok-test"}
+    )
+
+    assert result == "Responses answer.\n\n## Sources\n- [Example Source](https://example.com/source)"
+    assert fake_client.post_calls[0]["url"] == "https://example.invalid/v1/responses"
+
+
+@pytest.mark.asyncio
+async def test_execute_responses_search_parses_sse_done_payload(monkeypatch) -> None:
+    """Verify Responses SSE output_text.done payloads are parsed robustly."""
+    provider = _provider("https://example.invalid")
+    response = httpx.Response(
+        200,
+        request=httpx.Request("POST", "https://example.invalid/v1/responses"),
+        headers={"content-type": "text/event-stream"},
+        text=(
+            'event: response.output_text.delta\n'
+            'data: {"type":"response.output_text.delta","delta":"Ignored "}\n\n'
+            'event: response.output_text.done\n'
+            'data: {"type":"response.output_text.done","text":"Final SSE answer.",'
+            '"annotations":[{"type":"url_citation","title":"SSE Source",'
+            '"url":"https://example.com/sse"}]}\n\n'
+            'data: [DONE]\n'
+        ),
+    )
+    fake_client = FakeAsyncClient([response])
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: fake_client)
+
+    result = await provider._execute_responses_search_with_retry(
+        {"Authorization": "Bearer test-key"}, {"model": "grok-test"}
+    )
+
+    assert result == "Final SSE answer.\n\n## Sources\n- [SSE Source](https://example.com/sse)"
+
+
+@pytest.mark.asyncio
+async def test_search_falls_back_to_legacy_chat_when_responses_is_unsupported(
+    monkeypatch,
+) -> None:
+    """Verify unsupported Responses backends fall back to chat completions."""
+    provider = _provider()
+
+    async def unsupported(headers, payload, ctx=None) -> str:
+        """Raise a deterministic unsupported Responses error."""
+        del headers, payload, ctx
+        raise ResponsesUnsupportedError("unsupported")
+
+    async def legacy(headers, payload, ctx=None) -> str:
+        """Return the legacy fallback answer."""
+        del headers, ctx
+        assert payload["messages"][0]["content"] == SEARCH_PROMPT
+        return "Legacy answer\n\n## Sources\n- [FastMCP](https://gofastmcp.com)"
+
+    monkeypatch.setattr(provider, "_execute_responses_search_with_retry", unsupported)
+    monkeypatch.setattr(provider, "_execute_stream_with_retry", legacy)
+
+    result = await provider.search("What is FastMCP?")
+
+    assert result == "Legacy answer\n\n## Sources\n- [FastMCP](https://gofastmcp.com)"
+
+
+@pytest.mark.asyncio
+async def test_search_retries_responses_without_explicit_tools_for_auto_search_proxy(
+    monkeypatch,
+) -> None:
+    """Verify duplicate web_search tool errors retry Responses without tools."""
+    provider = _provider("https://example.invalid")
+    duplicate_tool_response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "https://example.invalid/v1/responses"),
+        json={
+            "error": {"message": "Multiple web search tools are not supported"}
+        },
+    )
+    success_response = httpx.Response(
+        200,
+        request=httpx.Request("POST", "https://example.invalid/v1/responses"),
+        json={
+            "output": [
+                {
+                    "type": "message",
+                    "content": [
+                        {"type": "output_text", "text": "Auto-search answer."}
+                    ],
+                }
+            ]
+        },
+    )
+    fake_client = FakeAsyncClient([duplicate_tool_response, success_response])
+
+    async def legacy(headers, payload, ctx=None) -> str:
+        """Fail if legacy chat fallback is used unexpectedly."""
+        del headers, payload, ctx
+        raise AssertionError("Legacy chat fallback should not run")
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: fake_client)
+    monkeypatch.setattr(provider, "_execute_stream_with_retry", legacy)
+
+    result = await provider.search("What is FastMCP?")
+
+    assert result == "Auto-search answer."
+    assert fake_client.post_calls[0]["json"]["tools"] == [{"type": "web_search"}]
+    assert "tools" not in fake_client.post_calls[1]["json"]
 
 
 @pytest.mark.asyncio

@@ -37,6 +37,28 @@ def extract_unique_urls(text: str) -> list[str]:
     return urls
 
 
+def join_api_url(base_url: str, path: str, api_version: str = "v1") -> str:
+    """
+    Join an OpenAI-compatible API base URL with an endpoint path.
+
+    Args:
+        base_url: The configured API base URL.
+        path: The endpoint path to append.
+        api_version: The API version segment to add when missing.
+
+    Returns:
+        The joined URL with exactly one API version segment.
+    """
+    normalized_base = base_url.rstrip("/")
+    normalized_path = path if path.startswith("/") else f"/{path}"
+    version_fragment = f"/{api_version}"
+
+    if normalized_base.endswith(version_fragment):
+        return f"{normalized_base}{normalized_path}"
+
+    return f"{normalized_base}{version_fragment}{normalized_path}"
+
+
 def looks_like_meta_refusal(paragraph: str) -> bool:
     """
     Detect whether a paragraph is prompt-conflict boilerplate.

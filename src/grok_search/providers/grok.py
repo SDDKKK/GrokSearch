@@ -3,9 +3,11 @@ Grok provider implementations for search and page-level tools.
 """
 
 import json
+import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from tenacity import (
@@ -19,6 +21,7 @@ from tenacity.wait import wait_base
 from ..logger import log_info
 from ..prompts import RANK_SOURCES_PROMPT, SEARCH_PROMPT, URL_DESCRIBE_PROMPT
 from ..runtime import RetrySettings
+from ..utils import join_api_url as _join_api_url
 from ..utils import sanitize_model_output
 from .base import BaseSearchProvider
 
@@ -110,6 +113,445 @@ def _extract_text_from_payload(payload: dict[str, Any]) -> str:
         return "".join(fragment for fragment in fragments if fragment)
 
     return ""
+
+
+def _get_responses_message_content(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    Extract message content blocks from a Responses output item.
+    """
+    content = item.get("content")
+    if isinstance(content, list):
+        return [block for block in content if isinstance(block, dict)]
+
+    message = item.get("message")
+    if isinstance(message, dict):
+        nested_content = message.get("content")
+        if isinstance(nested_content, list):
+            return [block for block in nested_content if isinstance(block, dict)]
+
+    return []
+
+
+def _extract_responses_text(payload: dict[str, Any]) -> str:
+    """
+    Extract final message text from a Responses API payload.
+    """
+    if not isinstance(payload, dict):
+        return ""
+
+    output = payload.get("output")
+    if not isinstance(output, list):
+        return ""
+
+    fragments: list[str] = []
+    for item in output:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for block in _get_responses_message_content(item):
+            if block.get("type") != "output_text":
+                continue
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                fragments.append(text)
+
+    return "\n".join(fragments)
+
+
+def _normalize_source_title(title: str | None, url: str) -> str:
+    """
+    Normalize a source title into a readable label.
+    """
+    clean_title = (title or "").strip()
+    if clean_title and not clean_title.isdigit():
+        return clean_title
+
+    return urlparse(url).hostname or url
+
+
+def _extract_responses_sources(payload: dict[str, Any]) -> list[dict[str, str]]:
+    """
+    Extract and deduplicate sources from a Responses API payload.
+    """
+    if not isinstance(payload, dict):
+        return []
+
+    output = payload.get("output")
+    if not isinstance(output, list):
+        return []
+
+    seen: set[str] = set()
+    sources: list[dict[str, str]] = []
+
+    def add_source(url: str, title: str | None) -> None:
+        if not url or url in seen:
+            return
+        seen.add(url)
+        sources.append({"title": _normalize_source_title(title, url), "url": url})
+
+    for item in output:
+        if not isinstance(item, dict):
+            continue
+
+        if item.get("type") == "web_search_call":
+            action = item.get("action")
+            if isinstance(action, dict):
+                raw_sources = action.get("sources")
+                if isinstance(raw_sources, list):
+                    for source in raw_sources:
+                        if not isinstance(source, dict):
+                            continue
+                        url = source.get("url")
+                        if isinstance(url, str):
+                            title = source.get("title")
+                            add_source(url, title if isinstance(title, str) else None)
+            continue
+
+        if item.get("type") != "message":
+            continue
+
+        for block in _get_responses_message_content(item):
+            annotations = block.get("annotations")
+            if not isinstance(annotations, list):
+                continue
+            for annotation in annotations:
+                if not isinstance(annotation, dict):
+                    continue
+                if annotation.get("type") != "url_citation":
+                    continue
+                url = annotation.get("url")
+                if isinstance(url, str):
+                    title = annotation.get("title")
+                    add_source(url, title if isinstance(title, str) else None)
+
+    return sources
+
+
+def _format_sources_markdown(sources: list[dict[str, str]]) -> str:
+    """
+    Format normalized sources into the provider's trailing markdown block.
+    """
+    if not sources:
+        return ""
+
+    lines = ["## Sources"]
+    for source in sources:
+        lines.append(f"- [{source['title']}]({source['url']})")
+    return "\n\n" + "\n".join(lines)
+
+
+def _is_responses_payload(payload: Any) -> bool:
+    """
+    Check whether a decoded payload looks like a Responses API body.
+    """
+    return isinstance(payload, dict) and isinstance(payload.get("output"), list)
+
+
+def _extract_responses_payload_from_sse(body: str) -> dict[str, Any] | None:
+    """
+    Extract the final Responses payload from an SSE response body.
+
+    Some compatible facades return text/event-stream for non-streaming requests.
+    Prefer a completed Responses payload and otherwise reconstruct a minimal
+    Responses payload from output_text deltas/done events.
+    """
+    completed_payload: dict[str, Any] | None = None
+    text_fragments: list[str] = []
+    done_text = ""
+    done_annotations: list[dict[str, Any]] = []
+
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload_text = line[5:].lstrip()
+        if not payload_text or payload_text == "[DONE]":
+            continue
+        try:
+            event_payload = json.loads(payload_text)
+        except json.JSONDecodeError:
+            continue
+
+        if _is_responses_payload(event_payload):
+            completed_payload = event_payload
+            continue
+
+        response_payload = event_payload.get("response")
+        if _is_responses_payload(response_payload):
+            completed_payload = response_payload
+            continue
+
+        event_type = event_payload.get("type")
+        if event_type == "response.output_text.delta":
+            delta = event_payload.get("delta")
+            if isinstance(delta, str):
+                text_fragments.append(delta)
+        elif event_type == "response.output_text.done":
+            text = event_payload.get("text")
+            if isinstance(text, str):
+                done_text = text
+            annotations = event_payload.get("annotations")
+            if isinstance(annotations, list):
+                done_annotations = [a for a in annotations if isinstance(a, dict)]
+
+    if completed_payload is not None:
+        return completed_payload
+
+    text = done_text or "".join(text_fragments)
+    if not text:
+        return None
+
+    return {
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": text,
+                        "annotations": done_annotations,
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def _looks_like_responses_unsupported_error(response: httpx.Response) -> bool:
+    """
+    Check whether an HTTP error indicates the Responses API is unsupported.
+    """
+    if response.status_code in {404, 405}:
+        return True
+
+    if response.status_code not in {400, 422}:
+        return False
+
+    try:
+        body = json.dumps(response.json(), ensure_ascii=False).lower()
+    except ValueError:
+        body = response.text.lower()
+    unsupported_markers = (
+        "unsupported",
+        "not supported",
+        "unknown parameter",
+        "unsupported parameter",
+        "unexpected parameter",
+        "unknown field",
+        "invalid tool",
+        "unknown tool",
+        "extra inputs are not permitted",
+    )
+    responses_markers = (
+        "responses",
+        "/responses",
+        "tools",
+        "web_search",
+        "instructions",
+        "input",
+    )
+    return any(marker in body for marker in unsupported_markers) and any(
+        marker in body for marker in responses_markers
+    )
+
+
+def _looks_like_duplicate_web_search_tools_error(response: httpx.Response) -> bool:
+    """
+    Check whether the backend rejected an explicit web_search tool as duplicate.
+    """
+    if response.status_code not in {400, 422}:
+        return False
+
+    try:
+        body = json.dumps(response.json(), ensure_ascii=False).lower()
+    except ValueError:
+        body = response.text.lower()
+    return "multiple web search tools" in body and "not supported" in body
+
+
+def _responses_payload_without_tools(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    Copy a Responses payload while removing explicit tool declarations.
+    """
+    toolless_payload = dict(payload)
+    toolless_payload.pop("tools", None)
+    return toolless_payload
+
+
+class ResponsesUnsupportedError(RuntimeError):
+    """
+    Raised when an upstream backend clearly does not support Responses search.
+    """
+
+
+def _strip_markdown_label(value: str) -> str:
+    """
+    Remove common Markdown list/heading/label decoration from a line.
+    """
+    cleaned = value.strip()
+    cleaned = re.sub(r"^[-*+]\s+", "", cleaned)
+    cleaned = re.sub(r"^#{1,6}\s+", "", cleaned)
+    cleaned = cleaned.strip(" *_`\t")
+    return cleaned.strip()
+
+
+def _split_label_value(line: str) -> tuple[str, str] | None:
+    """
+    Split loose Markdown label lines such as '**Title:** Foo'.
+    """
+    match = re.match(
+        r"^\s*(?:[-*+]\s*)?(?:\*\*)?([A-Za-z][A-Za-z ]{1,30})(?:\*\*)?\s*:\s*(.+?)\s*$",
+        line,
+    )
+    if not match:
+        return None
+    return match.group(1).strip().lower(), _strip_markdown_label(match.group(2))
+
+
+def _quoted_fragments(text: str) -> list[str]:
+    """
+    Extract double-quoted fragments and normalize quote marks.
+    """
+    fragments = re.findall(r'["“]([^"”]+)["”]', text)
+    return [f'"{fragment.strip()}"' for fragment in fragments]
+
+
+def _append_extracts(extracts: list[str], text: str) -> None:
+    """
+    Append extract fragments while preferring quoted verbatim snippets.
+    """
+    cleaned = _strip_markdown_label(text)
+    if not cleaned:
+        return
+    quoted = _quoted_fragments(cleaned)
+    if quoted:
+        extracts.extend(quoted)
+    else:
+        extracts.append(cleaned)
+
+
+def _natural_language_description_parts(text: str) -> dict[str, str]:
+    """
+    Pull title, summary, and extracts from prose-like model output.
+    """
+    fields: dict[str, str] = {}
+    title_match = re.search(
+        r"\b(?:page\s+)?title\s+(?:is|=|:)\s*[\"“]([^\"”]+)[\"”]",
+        text,
+        re.IGNORECASE,
+    )
+    if title_match:
+        fields["title"] = title_match.group(1).strip()
+
+    summary_match = re.search(
+        r"\b(?:summary|description)\s*:\s*(.*?)(?=\s+"
+        r"(?:extracts?|quotes?)\s*(?:include|:)|$)",
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if summary_match:
+        fields["summary"] = summary_match.group(1).strip().rstrip(" .") + "."
+
+    extracts_match = re.search(
+        r"\b(?:extracts?|quotes?)\s*(?:include|:)\s*(.+)$",
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if extracts_match:
+        fragments = _quoted_fragments(extracts_match.group(1))
+        if fragments:
+            fields["extracts"] = " | ".join(fragments)
+
+    return fields
+
+
+def _parse_url_description_result(raw_result: str, url: str) -> dict[str, str]:
+    """
+    Parse exact, loose Markdown, or prose URL-description model output.
+    """
+    result = sanitize_model_output(raw_result).strip()
+    natural_fields = _natural_language_description_parts(result)
+    title = natural_fields.get("title", "")
+    summary = natural_fields.get("summary", "")
+    extracts: list[str] = []
+    if natural_fields.get("extracts"):
+        extracts.extend(natural_fields["extracts"].split(" | "))
+
+    mode = ""
+    summary_lines: list[str] = []
+    for raw_line in result.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        label_value = _split_label_value(line)
+        if label_value:
+            label, value = label_value
+            if label in {"title", "page title"}:
+                title = value or title
+                mode = ""
+                continue
+            if label in {"summary", "description"}:
+                summary = value or summary
+                mode = ""
+                continue
+            if label in {"extract", "extracts", "quotes", "key extracts"}:
+                _append_extracts(extracts, value)
+                mode = "extracts"
+                continue
+
+        heading = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+        if heading:
+            heading_text = _strip_markdown_label(heading.group(1))
+            if "extract" in heading_text.lower() or "quote" in heading_text.lower():
+                mode = "extracts"
+            elif not title:
+                title = heading_text
+                mode = ""
+            else:
+                mode = ""
+            continue
+
+        if mode == "extracts" or re.match(r"^[-*+]\s+", line):
+            _append_extracts(extracts, line)
+            continue
+
+        if not summary and not summary_lines:
+            summary_lines.append(_strip_markdown_label(line))
+
+    if not title:
+        title = url
+    if not summary and summary_lines:
+        summary = " ".join(line for line in summary_lines if line).strip()
+
+    deduped_extracts: list[str] = []
+    seen_extracts: set[str] = set()
+    for extract in extracts:
+        if extract and extract not in seen_extracts:
+            seen_extracts.add(extract)
+            deduped_extracts.append(extract)
+
+    response = {
+        "title": title,
+        "summary": summary,
+        "extracts": " | ".join(deduped_extracts),
+        "url": url,
+    }
+    if not summary and not deduped_extracts:
+        response["summary"] = result
+    return response
+
+
+def _describe_url_failure(url: str, message: str) -> dict[str, str]:
+    """
+    Build a stable fallback response for describe_url failures.
+    """
+    return {
+        "title": url,
+        "summary": f"Unable to describe URL: {message}",
+        "extracts": "",
+        "url": url,
+        "error": f"Describe URL failed: {message}",
+    }
 
 
 def get_local_time_info() -> str:
@@ -391,15 +833,22 @@ class GrokSearchProvider(BaseSearchProvider):
         time_context = (
             get_local_time_info() + "\n" if _needs_time_context(query) else ""
         )
+        full_query = time_context + query + platform_prompt
 
-        payload = {
+        responses_payload = {
+            "model": self.model,
+            "instructions": SEARCH_PROMPT,
+            "input": [{"role": "user", "content": full_query}],
+            "tools": [{"type": "web_search"}],
+        }
+        legacy_payload = {
             "model": self.model,
             "messages": [
                 {
                     "role": "system",
                     "content": SEARCH_PROMPT,
                 },
-                {"role": "user", "content": time_context + query + platform_prompt},
+                {"role": "user", "content": full_query},
             ],
             "stream": True,
         }
@@ -408,7 +857,12 @@ class GrokSearchProvider(BaseSearchProvider):
             ctx, f"platform_prompt: {query + platform_prompt}", self.debug_enabled
         )
 
-        return await self._execute_stream_with_retry(headers, payload, ctx)
+        try:
+            return await self._execute_responses_search_with_retry(
+                headers, responses_payload, ctx
+            )
+        except ResponsesUnsupportedError:
+            return await self._execute_stream_with_retry(headers, legacy_payload, ctx)
 
     async def _parse_streaming_response(
         self, response: httpx.Response, ctx=None
@@ -503,6 +957,104 @@ class GrokSearchProvider(BaseSearchProvider):
                         return await self._parse_streaming_response(response, ctx)
         raise RuntimeError("Search request ended without a response")
 
+    async def _execute_responses_search_with_retry(
+        self, headers: dict[str, str], payload: dict[str, Any], ctx=None
+    ) -> str:
+        """
+        Execute a non-streaming Responses search request with retry handling.
+
+        Args:
+            headers: The HTTP headers for the request.
+            payload: The JSON payload sent to the upstream API.
+            ctx: Optional FastMCP context used for logging.
+
+        Returns:
+            The cleaned model response text with an optional sources block.
+        """
+        timeout = httpx.Timeout(connect=6.0, read=120.0, write=10.0, pool=None)
+
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            async for attempt in AsyncRetrying(
+                stop=stop_after_attempt(self.retry_settings.max_attempts + 1),
+                wait=_WaitWithRetryAfter(
+                    self.retry_settings.multiplier,
+                    self.retry_settings.max_wait,
+                ),
+                retry=retry_if_exception(_is_retryable_exception),
+                reraise=True,
+            ):
+                with attempt:
+                    endpoint = _join_api_url(self.api_url, "/responses")
+                    effective_payload = payload
+                    response = await client.post(
+                        endpoint,
+                        headers=headers,
+                        json=effective_payload,
+                    )
+                    if (
+                        "tools" in effective_payload
+                        and _looks_like_duplicate_web_search_tools_error(response)
+                    ):
+                        await log_info(
+                            ctx,
+                            "Responses backend rejected explicit web_search tools; "
+                            "retrying without tools",
+                            self.debug_enabled,
+                        )
+                        effective_payload = _responses_payload_without_tools(
+                            effective_payload
+                        )
+                        response = await client.post(
+                            endpoint,
+                            headers=headers,
+                            json=effective_payload,
+                        )
+
+                    if _looks_like_responses_unsupported_error(response):
+                        raise ResponsesUnsupportedError(
+                            f"Responses API unsupported: HTTP {response.status_code}"
+                        )
+
+                    response.raise_for_status()
+
+                    if "text/event-stream" in response.headers.get(
+                        "content-type", ""
+                    ).lower():
+                        data = _extract_responses_payload_from_sse(response.text)
+                        if data is None:
+                            raise ResponsesUnsupportedError(
+                                "Responses API returned an empty SSE payload"
+                            )
+                    else:
+                        try:
+                            data = response.json()
+                        except ValueError as exc:
+                            raise ResponsesUnsupportedError(
+                                "Responses API returned a non-JSON payload"
+                            ) from exc
+
+                    if not _is_responses_payload(data):
+                        raise ResponsesUnsupportedError(
+                            "Responses API returned a non-Responses payload"
+                        )
+
+                    answer = sanitize_model_output(_extract_responses_text(data))
+                    sources_block = _format_sources_markdown(
+                        _extract_responses_sources(data)
+                    )
+
+                    if answer and sources_block:
+                        result = f"{answer}{sources_block}"
+                    elif sources_block:
+                        result = sources_block.lstrip()
+                    else:
+                        result = answer
+
+                    await log_info(ctx, f"content: {result}", self.debug_enabled)
+                    return result
+
+        raise RuntimeError("Search request ended without a response")
+
     async def describe_url(self, url: str, ctx=None) -> dict:
         """
         Ask Grok to inspect a URL and return a title with extracts.
@@ -526,14 +1078,16 @@ class GrokSearchProvider(BaseSearchProvider):
             ],
             "stream": True,
         }
-        result = await self._execute_stream_with_retry(headers, payload, ctx)
-        title, extracts = url, ""
-        for line in result.strip().splitlines():
-            if line.startswith("Title:"):
-                title = line[6:].strip() or url
-            elif line.startswith("Extracts:"):
-                extracts = line[9:].strip()
-        return {"title": title, "extracts": extracts, "url": url}
+        try:
+            result = await self._execute_stream_with_retry(headers, payload, ctx)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            return _describe_url_failure(url, message)
+
+        if not result or not result.strip():
+            return _describe_url_failure(url, "empty provider response")
+
+        return _parse_url_description_result(result, url)
 
     async def rank_sources(
         self, query: str, sources_text: str, total: int, ctx=None

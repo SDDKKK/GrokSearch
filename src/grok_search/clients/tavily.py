@@ -416,12 +416,19 @@ class TavilyClient:
                     if isinstance(legacy_results, list)
                     else []
                 )
-                if (
-                    isinstance(legacy_results, list)
-                    and legacy_results
-                    and not legacy_filtered
-                ):
+                if isinstance(legacy_results, list) and legacy_results:
                     response_payload["raw_count"] = len(legacy_results)
-                    response_payload["filtered_out_count"] = len(legacy_results)
+                    response_payload["filtered_out_count"] = len(legacy_results) - len(
+                        legacy_filtered
+                    )
+                    response_payload["fallback_used"] = "legacy_unscoped_request"
+                    if legacy_filtered:
+                        if "base_url" in legacy_data:
+                            response_payload["base_url"] = legacy_data["base_url"]
+                        response_payload["results"] = legacy_filtered
+                        if "response_time" in legacy_data:
+                            response_payload["response_time"] = legacy_data[
+                                "response_time"
+                            ]
 
             return response_payload

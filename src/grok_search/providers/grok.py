@@ -2,7 +2,6 @@
 Grok provider implementations for search and page-level tools.
 """
 
-import json
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -92,7 +91,7 @@ def _extract_choice_text(choice: dict[str, Any]) -> str:
 
 def _extract_text_from_payload(payload: dict[str, Any]) -> str:
     """
-    Extract response text from a streamed or non-streamed completion payload.
+    Extract response text from a chat completion payload.
 
     Args:
         payload: A decoded JSON payload from the upstream API.
@@ -401,20 +400,19 @@ class GrokSearchProvider(BaseSearchProvider):
                 },
                 {"role": "user", "content": time_context + query + platform_prompt},
             ],
-            "stream": True,
         }
 
         await log_info(
             ctx, f"platform_prompt: {query + platform_prompt}", self.debug_enabled
         )
 
-        return await self._execute_stream_with_retry(headers, payload, ctx)
+        return await self._execute_completion_with_retry(headers, payload, ctx)
 
-    async def _parse_streaming_response(
+    async def _parse_completion_response(
         self, response: httpx.Response, ctx=None
     ) -> str:
         """
-        Parse SSE or JSON completion responses into cleaned text.
+        Parse a JSON completion response into cleaned text.
 
         Args:
             response: The upstream HTTP response object.
@@ -423,42 +421,10 @@ class GrokSearchProvider(BaseSearchProvider):
         Returns:
             The cleaned model output text.
         """
+        payload = response.json()
         content = ""
-        full_body_buffer: list[str] = []
-
-        async for line in response.aiter_lines():
-            line = line.strip()
-            if not line:
-                continue
-
-            full_body_buffer.append(line)
-
-            if line.startswith("event:"):
-                continue
-
-            payload_text = line[5:].lstrip() if line.startswith("data:") else line
-            if payload_text == "[DONE]":
-                continue
-
-            try:
-                payload = json.loads(payload_text)
-            except json.JSONDecodeError:
-                continue
-
-            content += _extract_text_from_payload(payload)
-
-        if not content and full_body_buffer:
-            for item in full_body_buffer:
-                if item.startswith("event:"):
-                    continue
-                payload_text = item[5:].lstrip() if item.startswith("data:") else item
-                if payload_text == "[DONE]":
-                    continue
-                try:
-                    payload = json.loads(payload_text)
-                except json.JSONDecodeError:
-                    continue
-                content += _extract_text_from_payload(payload)
+        if isinstance(payload, dict):
+            content = _extract_text_from_payload(payload)
 
         content = sanitize_model_output(content)
 
@@ -466,11 +432,11 @@ class GrokSearchProvider(BaseSearchProvider):
 
         return content
 
-    async def _execute_stream_with_retry(
+    async def _execute_completion_with_retry(
         self, headers: dict[str, str], payload: dict[str, Any], ctx=None
     ) -> str:
         """
-        Execute a streaming completion request with retry handling.
+        Execute a completion request with retry handling.
 
         Args:
             headers: The HTTP headers for the request.
@@ -493,14 +459,13 @@ class GrokSearchProvider(BaseSearchProvider):
                 reraise=True,
             ):
                 with attempt:
-                    async with client.stream(
-                        "POST",
+                    response = await client.post(
                         f"{self.api_url}/chat/completions",
                         headers=headers,
                         json=payload,
-                    ) as response:
-                        response.raise_for_status()
-                        return await self._parse_streaming_response(response, ctx)
+                    )
+                    response.raise_for_status()
+                    return await self._parse_completion_response(response, ctx)
         raise RuntimeError("Search request ended without a response")
 
     async def describe_url(self, url: str, ctx=None) -> dict:
@@ -524,9 +489,8 @@ class GrokSearchProvider(BaseSearchProvider):
                 {"role": "system", "content": URL_DESCRIBE_PROMPT},
                 {"role": "user", "content": url},
             ],
-            "stream": True,
         }
-        result = await self._execute_stream_with_retry(headers, payload, ctx)
+        result = await self._execute_completion_with_retry(headers, payload, ctx)
         title, extracts = url, ""
         for line in result.strip().splitlines():
             if line.startswith("Title:"):
@@ -560,9 +524,8 @@ class GrokSearchProvider(BaseSearchProvider):
                 {"role": "system", "content": RANK_SOURCES_PROMPT},
                 {"role": "user", "content": f"Query: {query}\n\n{sources_text}"},
             ],
-            "stream": True,
         }
-        result = await self._execute_stream_with_retry(headers, payload, ctx)
+        result = await self._execute_completion_with_retry(headers, payload, ctx)
         order: list[int] = []
         seen: set[int] = set()
         for token in result.strip().split():

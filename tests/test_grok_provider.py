@@ -17,35 +17,43 @@ from grok_search.runtime import RetrySettings
 from grok_search.utils import sanitize_model_output
 
 
-class FakeStreamResponse:
+class FakeCompletionResponse:
     """
-    Minimal async streaming response used for provider parsing tests.
+    Minimal JSON response used for provider parsing tests.
 
     Attributes:
-        lines: The streamed response lines.
+        payload: The completion payload returned by json.
     """
 
-    def __init__(self, lines: list[str]) -> None:
+    def __init__(self, payload: dict[str, Any]) -> None:
         """
-        Store the fake stream lines for later iteration.
+        Store the fake completion payload.
 
         Args:
-            lines: The streamed text lines exposed by aiter_lines.
+            payload: The JSON payload exposed by json.
 
         Returns:
             None.
         """
-        self.lines = lines
+        self.payload = payload
 
-    async def aiter_lines(self):
+    def json(self) -> dict[str, Any]:
         """
-        Yield the configured lines as an async iterator.
+        Return the configured JSON payload.
 
         Returns:
-            An async iterator over the configured lines.
+            The configured completion payload.
         """
-        for line in self.lines:
-            yield line
+        return self.payload
+
+    def raise_for_status(self) -> None:
+        """
+        Simulate a successful HTTP response.
+
+        Returns:
+            None.
+        """
+        return None
 
 
 class FakeAsyncClient:
@@ -109,7 +117,7 @@ Sources
 
 
 @pytest.mark.asyncio
-async def test_parse_streaming_response_accepts_message_content_payload() -> None:
+async def test_parse_completion_response_accepts_message_content_payload() -> None:
     """
     Verify that the provider can parse non-delta message payloads.
 
@@ -121,14 +129,11 @@ async def test_parse_streaming_response_accepts_message_content_payload() -> Non
         "test-key",
         retry_settings=RetrySettings(max_attempts=1, multiplier=1.0, max_wait=1),
     )
-    response = FakeStreamResponse(
-        [
-            'data: {"choices":[{"message":{"content":"Structured answer"}}]}',
-            "data: [DONE]",
-        ]
+    response = FakeCompletionResponse(
+        {"choices": [{"message": {"content": "Structured answer"}}]}
     )
 
-    result = await provider._parse_streaming_response(cast(Any, response))
+    result = await provider._parse_completion_response(cast(Any, response))
 
     assert result == "Structured answer"
 
@@ -300,7 +305,7 @@ async def test_search_falls_back_to_legacy_chat_when_responses_is_unsupported(
         return "Legacy answer\n\n## Sources\n- [FastMCP](https://gofastmcp.com)"
 
     monkeypatch.setattr(provider, "_execute_responses_search_with_retry", unsupported)
-    monkeypatch.setattr(provider, "_execute_stream_with_retry", legacy)
+    monkeypatch.setattr(provider, "_execute_completion_with_retry", legacy)
 
     result = await provider.search("What is FastMCP?")
 
@@ -342,7 +347,7 @@ async def test_search_retries_responses_without_explicit_tools_for_auto_search_p
         raise AssertionError("Legacy chat fallback should not run")
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: fake_client)
-    monkeypatch.setattr(provider, "_execute_stream_with_retry", legacy)
+    monkeypatch.setattr(provider, "_execute_completion_with_retry", legacy)
 
     result = await provider.search("What is FastMCP?")
 
@@ -393,7 +398,7 @@ async def test_describe_url_parses_strict_and_loose_markdown_sections(
             '- "The second original fragment."\n'
         )
 
-    monkeypatch.setattr(provider, "_execute_stream_with_retry", loose_markdown)
+    monkeypatch.setattr(provider, "_execute_completion_with_retry", loose_markdown)
 
     result = await provider.describe_url("https://example.com/article")
 
@@ -441,7 +446,7 @@ async def test_describe_url_parses_natural_language_output(monkeypatch) -> None:
             'Extracts include "Alpha original quote" and "Beta original quote".'
         )
 
-    monkeypatch.setattr(provider, "_execute_stream_with_retry", natural_language)
+    monkeypatch.setattr(provider, "_execute_completion_with_retry", natural_language)
 
     result = await provider.describe_url("https://example.com/natural")
 
@@ -485,7 +490,7 @@ async def test_describe_url_returns_diagnostic_when_provider_fails(monkeypatch) 
         del headers, payload, ctx
         raise RuntimeError("upstream timeout")
 
-    monkeypatch.setattr(provider, "_execute_stream_with_retry", failing_request)
+    monkeypatch.setattr(provider, "_execute_completion_with_retry", failing_request)
 
     result = await provider.describe_url("https://example.com/down")
 
@@ -496,3 +501,91 @@ async def test_describe_url_returns_diagnostic_when_provider_fails(monkeypatch) 
         "url": "https://example.com/down",
         "error": "Describe URL failed: RuntimeError: upstream timeout",
     }
+
+@pytest.mark.asyncio
+async def test_search_fallback_uses_non_streaming_completion_request(
+    monkeypatch,
+) -> None:
+    """Verify Responses fallback sends a regular JSON chat completion request."""
+    captured: dict[str, object] = {}
+
+    class FallbackClient:
+        """Fake client that forbids legacy streaming and records POST calls."""
+
+        def __init__(self, *args, **kwargs) -> None:
+            del args, kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> bool:
+            del exc_type, exc, tb
+            return False
+
+        async def post(self, endpoint, headers=None, json=None):
+            captured["endpoint"] = endpoint
+            captured["headers"] = headers
+            captured["json"] = json
+            return FakeCompletionResponse(
+                {"choices": [{"message": {"content": "Non-streaming fallback"}}]}
+            )
+
+        def stream(self, *args, **kwargs):
+            del args, kwargs
+            raise AssertionError("Streaming requests should not be used")
+
+    async def unsupported(headers, payload, ctx=None) -> str:
+        del headers, payload, ctx
+        raise ResponsesUnsupportedError("unsupported")
+
+    monkeypatch.setattr(httpx, "AsyncClient", FallbackClient)
+    provider = _provider("https://example.invalid/v1")
+    monkeypatch.setattr(provider, "_execute_responses_search_with_retry", unsupported)
+
+    result = await provider.search("What is FastMCP?")
+
+    assert result == "Non-streaming fallback"
+    assert captured["endpoint"] == "https://example.invalid/v1/chat/completions"
+    request_payload = captured["json"]
+    assert isinstance(request_payload, dict)
+    assert "stream" not in request_payload
+
+
+@pytest.mark.asyncio
+async def test_rank_sources_uses_non_streaming_completion_request(monkeypatch) -> None:
+    """Verify ranking uses a regular JSON chat completion request."""
+    captured: dict[str, object] = {}
+
+    class RankingClient:
+        def __init__(self, *args, **kwargs) -> None:
+            del args, kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> bool:
+            del exc_type, exc, tb
+            return False
+
+        async def post(self, endpoint, headers=None, json=None):
+            captured["endpoint"] = endpoint
+            captured["json"] = json
+            return FakeCompletionResponse(
+                {"choices": [{"message": {"content": "2 1"}}]}
+            )
+
+        def stream(self, *args, **kwargs):
+            del args, kwargs
+            raise AssertionError("Streaming requests should not be used")
+
+    monkeypatch.setattr(httpx, "AsyncClient", RankingClient)
+    provider = _provider("https://example.invalid/v1")
+
+    result = await provider.rank_sources("query", "1. A\n2. B", 2)
+
+    assert result == [2, 1]
+    assert captured["endpoint"] == "https://example.invalid/v1/chat/completions"
+    request_payload = captured["json"]
+    assert isinstance(request_payload, dict)
+    assert "stream" not in request_payload
+
